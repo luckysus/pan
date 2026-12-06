@@ -132,7 +132,7 @@ echo
 info "安装 Python 依赖"
 SRC_DIR=$(cd "$(dirname "$0")" && pwd)
 run "mkdir -p '$DIR/models'"
-for f in server.py requirements.txt config.example.json README.md; do
+for f in server.py ai_client.py requirements.txt config.example.json README.md; do
 	[ -f "$SRC_DIR/$f" ] || die "缺少 $SRC_DIR/$f，请把整个包解压后再运行"
 	run "cp -f '$SRC_DIR/$f' '$DIR/'"
 done

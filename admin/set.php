@@ -876,8 +876,8 @@ loginBtnPreview();
 	  <div class="green-grid">
 		<div class="green-f">
 		  <label>图片违规检测</label>
-		  <select class="form-control" name="green_check" default="<?php echo $conf['green_check']?>"><option value="0">关闭</option><option value="1">阿里云内容安全接口</option><option value="2">腾讯云内容安全接口</option><option value="3">自建检测服务（本机模型）</option></select>
-		  <p>自建检测不产生调用费、文件不出服务器，但要在服务器上另跑一个 Python 服务，部署见 <b>tools/nsfw/README.md</b>。</p>
+		  <select class="form-control" name="green_check" default="<?php echo $conf['green_check']?>"><option value="0">关闭</option><option value="1">阿里云内容安全接口</option><option value="2">腾讯云内容安全接口</option><option value="3">自建检测服务（本机模型）</option><option value="4">AI 视觉检测</option><option value="5">本机 + AI 双重检测</option></select>
+		  <p>可单独使用本机模型或 AI，也可选择双重检测。双重检测分别完成两个阶段，两边都通过才放行，异常固定转人工。部署见 <b>tools/nsfw/README.md</b>。</p>
 		</div>
 		<div class="green-f">
 		  <label>检测访问网址</label>
@@ -894,7 +894,7 @@ loginBtnPreview();
 		<div class="green-f">
 		  <label>命中后邮件通知</label>
 		  <select class="form-control" name="green_notify" default="<?php echo isset($conf['green_notify'])?$conf['green_notify']:0?>"><option value="0">关闭</option><option value="1">开启</option></select>
-		  <p>只有<b>已拦截</b>和<b>待人工</b>会发信。放行的不发（没人要看），检测失败也不发（那是检测服务本身的毛病，看状态行就行）。三种引擎都适用。</p>
+		  <p>只有<b>已拦截</b>和<b>待人工</b>会发信，放行不发。所有检测引擎均适用；AI 异常默认转人工，可在检测记录中查看原因。</p>
 		</div>
 		<div class="green-f">
 		  <label>收件邮箱</label>
@@ -953,7 +953,8 @@ loginBtnPreview();
 	  </div>
 	</div>
 
-	<div id="green_self" style="<?php echo $conf['green_check']!='3'?'display:none;':null; ?>">
+	<?php include __DIR__.'/partials/green_ai.php'; ?>
+	<div id="green_local" style="<?php echo !in_array((string)$conf['green_check'], ['3','4','5'], true)?'display:none;':null; ?>">
 	  <div class="green-sec">
 		<div class="green-sec-h">自建服务连接</div>
 		<div class="green-grid">
@@ -967,15 +968,15 @@ loginBtnPreview();
 			<input type="text" name="green_self_token" value="<?php echo htmlspecialchars(isset($conf['green_self_token'])?$conf['green_self_token']:'', ENT_QUOTES, 'UTF-8'); ?>" class="form-control" placeholder="选填，与 config.json 的 token 一致"/>
 			<p>同机还跑着别人的程序时才需要设。</p>
 		  </div>
-		  <div class="green-f">
+		  <div class="green-f" data-green-model-only>
 			<label>超时时间</label>
 			<div class="input-group"><input type="text" name="green_self_timeout" value="<?php echo htmlspecialchars(isset($conf['green_self_timeout']) && $conf['green_self_timeout']!==''?$conf['green_self_timeout']:'5', ENT_QUOTES, 'UTF-8'); ?>" class="form-control" placeholder="5"/><span class="input-group-addon">秒</span></div>
-			<p>服务没起来或超时一律<b>放行</b>，不会因为它挂了让用户传不了图。</p>
+			<p>单独本机模式中服务不可用或超时放行；双重检测模式异常固定转人工。</p>
 		  </div>
 		</div>
 	  </div>
 
-	  <div class="green-sec">
+	  <div class="green-sec" id="green_self" style="<?php echo !in_array((string)$conf['green_check'], ['3','5'], true)?'display:none;':null; ?>">
 		<div class="green-sec-h">图片判定<small>0~1 之间，调低更严、误伤也更多</small></div>
 		<div class="green-grid">
 		  <div class="green-f">
@@ -992,7 +993,7 @@ loginBtnPreview();
 	  </div>
 
 	  <div class="green-sec">
-		<div class="green-sec-h">视频检测<small>抽帧送进同一套模型；传完先挂起，检测完自动放行或封禁，不卡上传</small></div>
+		<div class="green-sec-h">视频检测<small>沿用当前抽帧设置；支持本机、AI 或双重检测，传完先待审核</small></div>
 		<div class="green-grid">
 		  <div class="green-f">
 			<label>视频违规检测</label>
@@ -1019,17 +1020,17 @@ loginBtnPreview();
 			<div class="green-f">
 			  <label>抽帧间隔</label>
 			  <div class="input-group"><input type="text" name="green_video_interval" value="<?php echo htmlspecialchars(isset($conf['green_video_interval']) && $conf['green_video_interval']!==''?$conf['green_video_interval']:'5', ENT_QUOTES, 'UTF-8'); ?>" class="form-control" placeholder="5"/><span class="input-group-addon">秒</span></div>
-			  <p>调小查得细但慢，一帧在 CPU 上一两百毫秒。短视频建议 1~2 秒，否则只抽得到一帧。</p>
+			  <p>调小查得细，耗时也增加。短视频建议 1~2 秒；AI 模式会逐一检测每张成功抽到的帧。</p>
 			</div>
 			<div class="green-f">
 			  <label>最多抽取帧数</label>
 			  <input type="text" name="green_video_frames" value="<?php echo htmlspecialchars(isset($conf['green_video_frames']) && $conf['green_video_frames']!==''?$conf['green_video_frames']:'40', ENT_QUOTES, 'UTF-8'); ?>" class="form-control" placeholder="40"/>
-			  <p>封顶，长片按这个数全片均匀取。40 帧两套模型约 15~25 秒。</p>
+			  <p>长片按这个数量全片均匀抽取。AI 模式不会因提前命中而跳过后续画面，费用随帧数增加。</p>
 			</div>
 			<div class="green-f">
-			  <label>待检超时自动放行</label>
+			  <label>待检超时时间</label>
 			  <div class="input-group"><input type="text" name="green_video_timeout" value="<?php echo htmlspecialchars(isset($conf['green_video_timeout']) && $conf['green_video_timeout']!==''?$conf['green_video_timeout']:'30', ENT_QUOTES, 'UTF-8'); ?>" class="form-control" placeholder="30"/><span class="input-group-addon">分钟</span></div>
-			  <p><b class="text-danger">安全阀，别关。</b>视频先挂起再放行，检测服务挂了的话所有视频会永远卡在待审核。</p>
+			  <p>包括排队在内的等待时间。单独本机模式超时放行；单独 AI 按失败处理设置执行；双重检测异常固定转人工。</p>
 			</div>
 			<div class="green-f">
 			  <label>跳过超长视频</label>
@@ -1066,65 +1067,9 @@ loginBtnPreview();
 屏蔽类型选不选都可以，会同时根据返回的建议结果进行屏蔽
 </div>
 </div>
-<script>
-function greenEngine(v){
-	var map = {1:'#green_aliyun', 2:'#green_qcloud', 3:'#green_self'};
-	for(var k in map){
-		var on = (String(k) === String(v));
-		/*
-		 * 隐藏的那一块要连同里面的表单控件一起禁用（禁用的控件不会被提交）。
-		 * 阿里云和腾讯云各有一个同名的 green_check_region，两个都提交的话后面那个
-		 * 会把前面的覆盖掉——选着阿里云保存一次，区域就变成腾讯云列表里的值了。
-		 */
-		$(map[k]).toggle(on).find('input,select,textarea').prop('disabled', !on);
-	}
-}
-$("select[name='green_check']").change(function(){ greenEngine($(this).val()); });
-/*
- * 初始状态直接读 default 属性，不读 .val()，也不放进 $(function(){}) 里等 ready。
- *
- * 页面底部那段回填 select[default] 的循环排在本段之后，这里读 .val() 只会拿到第一个
- * 选项「关闭」。整页打开时靠 ready 排到底部之后能绕过去，但从侧栏点进来是动态换页，
- * 页面脚本是插完节点后逐段 eval 的，DOM 早就 ready，$(function(){}) 当场就执行，
- * 于是三块引擎配置全被判成不该显示——选着自建检测，下面的自建服务连接、图片判定、
- * 视频检测却一块都不出来，还连带被 disabled。读 default 属性就跟回填顺序无关了。
- */
-greenEngine($("select[name='green_check']").attr('default') || '0');
-$("select[name='green_check_porn']").change(function(){
-	if($(this).val() == 1){
-		$("#green_check_porn_").show();
-	}else{
-		$("#green_check_porn_").hide();
-	}
-});
-$("select[name='green_check_terrorism']").change(function(){
-	if($(this).val() == 1){
-		$("#green_check_terrorism_").show();
-	}else{
-		$("#green_check_terrorism_").hide();
-	}
-});
-$("select[name='green_video']").change(function(){
-	$("#green_video_").toggle($(this).val() == 1);
-});
-//问一次检测服务自己：模型加载了几个、有没有 ffmpeg。
-//视频检测依赖 ffmpeg，装没装从网站这边完全看不出来，只能问它
-$.getJSON("./ajax.php?act=greenhealth", function(r){
-	if(r.code != 0){
-		$("#greenhealth").html('<b style="color:#d9534f">检测服务连不上</b>：'+(r.msg||''));
-		return;
-	}
-	var s = '已加载 '+r.models+' 个模型，队列 '+r.queue;
-	if(r.video){
-		s += '，<b style="color:#5cb85c">视频检测可用</b>（ffmpeg '+r.ffmpeg+'）';
-	}else{
-		s += '，<b style="color:#d9534f">视频检测不可用</b>：服务端没有 ffmpeg，开了也不会工作';
-	}
-	$("#greenhealth").html(s);
-}).fail(function(){
-	$("#greenhealth").html('<span style="color:#d9534f">检测服务状态查不到</span>');
-});
-</script>
+<link rel="stylesheet" href="../assets/css/ai-moderation.css?v=1"/>
+<script src="../assets/js/green-settings.js?v=2"></script>
+<script>if(window.PanGreenSettings)window.PanGreenSettings.scan();</script>
 <?php
 }
 theme_panel_end();

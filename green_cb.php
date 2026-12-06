@@ -57,14 +57,16 @@ if(!is_array($res)){
 	exit(json_encode(['code'=>-1, 'msg'=>'请求体不是 JSON']));
 }
 //钥匙对得上但任务号对不上，说明串了，不处理
-if($job['job'] !== '' && isset($res['job']) && (string)$res['job'] !== $job['job']){
+if($job['job'] !== '' && isset($res['job']) && (string)$res['job'] !== pan_ai_job_id($job['job'])){
 	exit(json_encode(['code'=>-1, 'msg'=>'任务号对不上']));
 }
 
-if(isset($res['status']) && $res['status'] === 'error'){
+if(isset($res['status']) && $res['status'] === 'error'
+	&& !(pan_ai_video_engine($job) === 'hybrid-video' && pan_ai_hybrid_video_block($res, $conf))){
 	//检测失败不在这里判死：记一次失败，交给轮询按重试次数决定是重试还是转人工
 	$DB->exec("UPDATE `pre_greenjob` SET `tries`=`tries`+1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
-	writeLog('视频检测失败（job '.$job['id'].'）：'.(isset($res['msg']) ? substr((string)$res['msg'], 0, 200) : ''));
+	$error_message = in_array(pan_ai_video_engine($job), ['ai-video','hybrid-video'], true) ? 'AI 接口调用失败，内容尚未判定' : (isset($res['msg']) ? substr((string)$res['msg'], 0, 200) : '');
+	writeLog('视频检测失败（job '.$job['id'].'）：'.$error_message);
 	exit(json_encode(['code'=>1, 'msg'=>'已记录失败']));
 }
 

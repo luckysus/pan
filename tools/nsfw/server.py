@@ -4,9 +4,10 @@
 自建图片/视频内容检测服务
 
 给彩虹外链网盘的「违规检测 → 自建检测服务」用。只监听本机回环地址，
-由 PHP 那边 curl 过来，文件不出服务器，也不产生任何云服务调用费。
+由 PHP 那边 curl 过来。本机模型不把文件发出服务器，也没有云服务调用费；
+选择 AI 引擎时会将实际图片/视频帧发送到后台配置的视觉接口，可能产生调用费用。
 
-依赖只有三个：onnxruntime、pillow、numpy。没有 web 框架，标准库的
+本机模型依赖 onnxruntime、pillow、numpy，AI-only 只需 pillow。没有 web 框架，标准库的
 ThreadingHTTPServer 足够——这个服务的并发量就等于站点的上传频率。
 视频检测额外需要 ffmpeg（系统装的或 pip 的 imageio-ffmpeg 都行），
 没有 ffmpeg 时图片检测照常工作，只是 /check_video 会明确返回不支持。
@@ -28,6 +29,7 @@ import base64
 import io
 import json
 import os
+import math
 import queue
 import re
 import shutil
@@ -43,12 +45,18 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
-    import numpy as np
-    import onnxruntime as ort
     from PIL import Image
 except ImportError as exc:  # pragma: no cover
     sys.stderr.write('缺少依赖：%s\n请先执行 pip install -r requirements.txt\n' % exc)
     sys.exit(1)
+
+try:
+    import numpy as np
+    import onnxruntime as ort
+except ImportError:  # AI-only deployments do not need local ONNX model dependencies.
+    np = ort = None
+
+from ai_client import AIError, AIReviewer, FORMATS
 
 Image.MAX_IMAGE_PIXELS = 120_000_000  # 挡住解压炸弹，超大图直接报错而不是把内存吃光
 
@@ -104,6 +112,8 @@ class Model(object):
     """
 
     def __init__(self, cfg):
+        if np is None or ort is None:
+            raise ValueError('本机模型需要 numpy 和 onnxruntime，请安装 requirements.txt')
         self.name = cfg['name']
         self.kind = cfg['kind']                      # anime | photo
         self.path = cfg['path']
@@ -271,18 +281,21 @@ class Detector(object):
                 log('视频检测不可用：%s。图片检测不受影响' % info)
 
         self.models = []
+        self.model_load_errors = 0
         for mc in cfg.get('models', []):
             if not mc.get('enabled', True):
                 continue
             if not os.path.isfile(mc['path']):
+                self.model_load_errors += 1
                 log('跳过 %s：模型文件不存在 %s' % (mc.get('name'), mc['path']))
                 continue
             try:
                 self.models.append(Model(mc))
             except Exception as exc:
+                self.model_load_errors += 1
                 log('加载 %s 失败：%s' % (mc.get('name'), exc))
         if not self.models:
-            log('警告：一个模型都没加载成功，服务会对所有图片返回 pass')
+            log('警告：一个本机模型都没加载成功；本机模型模式会返回 pass，AI 模式仍可独立使用')
 
     def load_image(self, payload):
         path = payload.get('path')
@@ -310,18 +323,33 @@ class Detector(object):
             raise ValueError('图片像素过大（%dx%d）' % (img.width, img.height))
         return img.convert('RGB')
 
-    def score_image(self, img):
+    def score_image(self, img, payload=None):
         """
         把一张图交给所有模型，返回 (较高的那个分, 每个模型的明细, 每个模型的分)。
         图片走一次，视频的每一帧也走这里，判分口径必须完全一致。
         """
+        if payload and payload.get('engine') == 'ai':
+            reviewer = payload.get('_ai_reviewer')
+            if not isinstance(reviewer, AIReviewer):
+                reviewer = AIReviewer(payload.get('ai'), payload.get('block', self.block),
+                                      payload.get('review', self.review))
+            result = reviewer.review_image(img)
+            return result['score'], {'ai': result}, {'ai': result['score']}
         detail = {}
         each = {}
         score = 0.0
+        strict = bool(payload and payload.get('_hybrid_local'))
+        if strict and (not self.models or self.model_load_errors):
+            raise ValueError('本机模型未加载，检测未完成')
         for model in self.models:
             try:
                 one, info = model.run(img)
+                if strict and (isinstance(one, bool) or not isinstance(one, (int, float, np.floating if np is not None else float))
+                               or not math.isfinite(float(one)) or not 0 <= one <= 1):
+                    raise ValueError('本机模型评分无效')
             except Exception as exc:
+                if strict:
+                    raise ValueError('本机模型推理未完整完成') from None
                 log('%s 推理失败：%s' % (model.name, exc))
                 detail[model.name] = {'error': str(exc)}
                 continue
@@ -332,13 +360,15 @@ class Detector(object):
         return score, detail, each
 
     def check(self, payload):
+        if payload.get('engine') == 'hybrid':
+            return self.check_hybrid(payload)
         started = time.time()
         # 阈值以调用方（后台设置）为准，config.json 里的只是没传时的兜底，
         # 这样站长在后台调完立刻生效，不用重启这个服务
         block = float(payload.get('block', self.block))
         review = float(payload.get('review', self.review))
         img = self.load_image(payload)
-        score, detail, each = self.score_image(img)
+        score, detail, each = self.score_image(img, payload)
 
         verdict = 'pass'
         if score >= block:
@@ -353,14 +383,72 @@ class Detector(object):
                 % (verdict, score,
                    ' '.join('%s=%.4f' % (k, v) for k, v in sorted(each.items())),
                    int((time.time() - started) * 1000),
-                   payload.get('path') or payload.get('url') or '-'))
-        return {
+                   '[AI image]' if payload.get('engine') == 'ai' else payload.get('path') or payload.get('url') or '-'))
+        result = {
             'ok': True,
-            'score': round(score, 4),
+            'score': score if payload.get('engine') == 'ai' or payload.get('_hybrid_local') else round(score, 4),
             'verdict': verdict,
             'detail': detail,
             'ms': int((time.time() - started) * 1000),
         }
+        if payload.get('engine') == 'ai':
+            result.update({'engine': 'ai', 'reason': detail['ai']['reason'], 'model': detail['ai']['model']})
+        return result
+
+    def check_hybrid(self, payload, video=False):
+        """Run local then AI independently; only two confirmed passes may release a file.
+
+        Each video stage retains its own sampling/aggregation. The AI stage keeps its
+        original whole-video time budget; total hybrid time is both stages combined.
+        """
+        started = time.time()
+        checks = {}
+        for engine, label in (('self', '本机'), ('ai', 'AI')):
+            stage_payload = dict(payload, engine=engine)
+            stage_payload.pop('_ai_reviewer', None)
+            stage_payload['_hybrid_local'] = engine == 'self'
+            if engine == 'self' and not video:
+                local = payload.get('local') or {}
+                stage_payload.update(block=local.get('block', self.block), review=local.get('review', self.review))
+            try:
+                if engine == 'self' and (not self.models or self.model_load_errors):
+                    raise ValueError('本机模型未加载')
+                stage = self.check_video(stage_payload) if video else self.check(stage_payload)
+                score = stage.get('score')
+                if (not stage.get('ok') or isinstance(score, bool) or not isinstance(score, (int, float))
+                        or not math.isfinite(score) or not 0 <= score <= 1
+                        or stage.get('verdict') not in ('pass', 'review', 'block')):
+                    raise ValueError('阶段检测结果无效')
+                stage = dict(stage, engine=engine)
+                if engine == 'ai':
+                    reason = stage.get('reason') or stage.get('detail', {}).get('ai', {}).get('reason') or stage.get('msg')
+                    if not isinstance(reason, str) or not reason.strip():
+                        raise ValueError('AI 检测结果缺少依据')
+                else:
+                    reason = '本机模型检测：%s，风险评分 %.4f' % (stage['verdict'], score)
+                    if video:
+                        reason += '，命中 %d/%d 帧' % (stage.get('hits', 0), stage.get('scored', 0))
+                        if stage.get('msg'):
+                            reason += '，' + stage['msg']
+                stage['reason'] = reason
+            except Exception:
+                # Provider/model exceptions can include credentials or private paths.
+                # A failed stage remains review even when standalone AI allows fail-open.
+                stage = {'ok': False, 'engine': engine, 'score': 0.0, 'verdict': 'review',
+                         'reason': label + '检测未完整完成，需人工审核', 'detail': {}}
+                if video:
+                    stage.update(frames=0, scored=0, hits=0, duration=0, hit_at=0, shot='')
+            checks[engine] = stage
+        rank = {'pass': 0, 'review': 1, 'block': 2}
+        deciding = max(checks.values(), key=lambda one: (rank[one['verdict']], one['score']))
+        result = {'ok': True, 'engine': 'hybrid', 'checks': checks,
+                  'verdict': deciding['verdict'], 'score': max(one['score'] for one in checks.values()),
+                  'reason': '本机：%s；AI：%s' % (checks['self']['reason'], checks['ai']['reason']),
+                  'detail': deciding.get('detail', {}), 'ms': int((time.time() - started) * 1000)}
+        if video:
+            for key in ('frames', 'scored', 'hits', 'duration', 'hit_at', 'shot'):
+                result[key] = deciding.get(key, '' if key == 'shot' else 0)
+        return result
 
     # ————————————————— 以下是视频 —————————————————
 
@@ -425,7 +513,7 @@ class Detector(object):
                 pass
             return src, None
 
-    def probe_duration(self, src):
+    def probe_duration(self, src, timeout=None):
         """
         读视频时长。故意用 ffmpeg 而不是 ffprobe：pip 装的 imageio-ffmpeg 只带
         ffmpeg 一个二进制，没有 ffprobe，用它就会在「系统没装 ffmpeg」的机器上失灵。
@@ -435,7 +523,7 @@ class Detector(object):
         try:
             out = subprocess.run([self.ffmpeg, '-nostdin', '-i', src],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                 timeout=self.v_probe_timeout)
+                                 timeout=self.v_probe_timeout if timeout is None else timeout)
         except Exception as exc:
             log('探测时长失败：%s' % exc)
             return 0.0
@@ -460,7 +548,7 @@ class Detector(object):
         span = duration * 0.96
         return [start + span * i / (count - 1) for i in range(count)]
 
-    def grab_frame(self, src, at):
+    def grab_frame(self, src, at, timeout=None):
         """
         取某个时间点的一帧。-ss 放在 -i 前面是输入侧快速定位：本地文件直接跳，
         HTTP 源走 Range 只拉这一段附近的数据——不这样做的话顺序解码一个 2G 的视频
@@ -474,7 +562,7 @@ class Detector(object):
                '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '3', '-']
         try:
             out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 timeout=self.v_frame_timeout)
+                                 timeout=self.v_frame_timeout if timeout is None else timeout)
         except subprocess.TimeoutExpired:
             log('抽帧超时 @%.1fs' % at)
             return None
@@ -508,6 +596,8 @@ class Detector(object):
         都可能让某一帧飙到 0.9，只看最高分会误判到没法用。所以要「够几帧命中」才封，
         单帧命中只转人工；除非某一帧高到离谱（single_frame_block），那一帧也算数。
         """
+        if payload.get('engine') == 'hybrid':
+            return self.check_hybrid(payload, video=True)
         started = time.time()
         if not self.ffmpeg:
             raise ValueError('服务端没有可用的 ffmpeg，视频检测不可用')
@@ -519,12 +609,18 @@ class Detector(object):
         interval = max(1.0, float(payload.get('interval', self.v_interval)))
         max_frames = max(1, int(payload.get('max_frames', self.v_max_frames)))
         max_duration = float(payload.get('max_duration', self.v_max_duration))
+        if payload.get('engine') == 'ai':
+            # A single job budget covers fetching, probing, extracting and all AI calls.
+            payload = dict(payload)
+            reviewer = AIReviewer(payload.get('ai'), block, review)
+            reviewer.deadline = time.monotonic() + reviewer.video_timeout
+            payload['_ai_reviewer'] = reviewer
         src = self.video_source(payload)
 
         # 远程的小文件先整个拉到本地，比一帧定位一次划算，跑完必须删掉
         src, tmpfile = self.maybe_cache(src)
         try:
-            res = self.scan_video(src, block, review, hit_need, interval, max_frames, max_duration)
+            res = self.scan_video(src, block, review, hit_need, interval, max_frames, max_duration, payload)
         finally:
             if tmpfile:
                 try:
@@ -536,12 +632,18 @@ class Detector(object):
         if self.log_requests:
             log('video verdict=%-6s score=%.4f 命中%d/%d帧 @%.1fs %dms %s'
                 % (res['verdict'], res['score'], res['hits'], res['scored'], res['hit_at'],
-                   res['ms'], payload.get('path') or payload.get('url') or '-'))
+                   res['ms'], '[AI video]' if payload.get('engine') == 'ai' else payload.get('path') or payload.get('url') or '-'))
+        if payload.get('engine') == 'ai':
+            res['engine'] = 'ai'
         return res
 
-    def scan_video(self, src, block, review, hit_need, interval, max_frames, max_duration):
+    def scan_video(self, src, block, review, hit_need, interval, max_frames, max_duration, payload=None):
         """真正抽帧打分的那一段。src 到这里已经是本地路径或可 Range 的地址了。"""
-        duration = self.probe_duration(src)
+        ai = bool(payload and payload.get('engine') == 'ai')
+        reviewer = payload.get('_ai_reviewer') if ai else None
+        duration = self.probe_duration(src, min(self.v_probe_timeout, reviewer.remaining())) if ai else self.probe_duration(src)
+        if ai:
+            reviewer.remaining()
         if max_duration > 0 and duration > max_duration:
             # 太长的片子跑完要几分钟，与其占满队列不如直接交给人工
             return {
@@ -558,8 +660,11 @@ class Detector(object):
         scored = 0
         misses = 0
         bymodel = {}
+        top_detail = {}
         for at in times:
-            img = self.grab_frame(src, at)
+            if ai:
+                reviewer.remaining()
+            img = self.grab_frame(src, at, min(self.v_frame_timeout, reviewer.remaining())) if ai else self.grab_frame(src, at)
             if img is None:
                 misses += 1
                 # 时长未知时是靠取不到帧来判断结尾的；连着三次取不到就当到头了
@@ -568,15 +673,15 @@ class Detector(object):
                 continue
             misses = 0
             scored += 1
-            one, _detail, each = self.score_image(img)
+            one, _detail, each = self.score_image(img, payload) if ai else self.score_image(img)
             for name, value in each.items():
                 bymodel[name] = max(bymodel.get(name, 0.0), value)
-            if one > top:
-                top, top_at, top_img = one, at, img
+            if one > top or scored == 1:
+                top, top_at, top_img, top_detail = one, at, img, _detail
             if one >= block:
                 hits += 1
                 # 已经够判封禁了，剩下的帧不用再跑——明显违规的视频能省下大半时间
-                if hits >= hit_need:
+                if hits >= hit_need and not ai:
                     break
 
         if scored == 0:
@@ -588,9 +693,12 @@ class Detector(object):
         elif top >= review:
             verdict = 'review'
 
+        detail = dict((k, round(v, 4)) for k, v in bymodel.items())
+        if ai:
+            detail['ai'] = top_detail['ai']
         return {
             'ok': True,
-            'score': round(top, 4),
+            'score': top if ai else round(top, 4),
             'verdict': verdict,
             'duration': round(duration, 1),
             'frames': len(times),
@@ -599,7 +707,7 @@ class Detector(object):
             'hit_at': round(top_at, 1),
             # 证据帧只在有必要看的时候带上，放行的视频没人会去翻，白白撑大回调体积
             'shot': self.make_shot(top_img) if (verdict != 'pass' and top_img is not None) else '',
-            'detail': dict((k, round(v, 4)) for k, v in bymodel.items()),
+            'detail': detail,
         }
 
 
@@ -632,7 +740,7 @@ class VideoJobs(object):
     def submit(self, payload):
         job_id = uuid.uuid4().hex
         item = {'job': job_id, 'status': 'queued', 'addtime': time.time(),
-                'result': None, 'msg': ''}
+                'result': None, 'msg': '', 'engine': payload.get('engine') if payload.get('engine') in ('ai', 'hybrid') else 'self'}
         with self.lock:
             self._gc()
             self.jobs[job_id] = item
@@ -671,8 +779,13 @@ class VideoJobs(object):
                 result = self.detector.check_video(payload)
                 status, msg = 'done', ''
             except Exception as exc:
-                result, status, msg = None, 'error', str(exc)
-                log('视频检测失败（%s）：%s' % (job_id, exc))
+                engine = payload.get('engine')
+                ai = engine in ('ai', 'hybrid')
+                result = {'engine': engine} if ai else None
+                status = 'error'
+                msg = ('双重检测异常，结果未确认' if engine == 'hybrid' else
+                       (str(exc) if isinstance(exc, AIError) else 'AI 视频检测异常，结果未确认')) if ai else str(exc)
+                log('视频检测失败（%s）：%s' % (job_id, msg))
             with self.lock:
                 item = self.jobs.get(job_id)
                 if item:
@@ -743,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
                 'video': bool(detector.video_enabled and detector.ffmpeg),
                 'ffmpeg': detector.ffmpeg_version if detector.ffmpeg else '',
                 'queue': self.server.jobs.depth() if self.server.jobs else 0,
+                'ai': {'version': 1, 'formats': list(FORMATS)},
+                'hybrid': True,
             })
         if path == '/result':
             if not self._authed():
@@ -755,7 +870,7 @@ class Handler(BaseHTTPRequestHandler):
             if not item:
                 # 结果过期或服务重启过。PHP 那边按「查不到」重新提交或走超时放行
                 return self._send(404, {'ok': False, 'msg': '没有这个任务（可能已过期）'})
-            body = {'ok': True, 'job': job_id, 'status': item['status'], 'msg': item['msg']}
+            body = {'ok': True, 'job': job_id, 'status': item['status'], 'msg': item['msg'], 'engine': item.get('engine', 'self')}
             if item['result']:
                 body.update(item['result'])
             return self._send(200, body)
@@ -772,6 +887,10 @@ class Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > 65536:
                 raise ValueError('请求体长度不合法')
             payload = json.loads(self.rfile.read(length).decode('utf-8'))
+            if not isinstance(payload, dict):
+                raise ValueError('请求必须为 JSON 对象')
+            if 'engine' in payload and payload['engine'] not in ('ai', 'self', 'hybrid'):
+                raise ValueError('不支持的检测引擎')
         except Exception as exc:
             return self._send(400, {'ok': False, 'msg': '请求解析失败：%s' % exc})
         try:
@@ -780,15 +899,26 @@ class Handler(BaseHTTPRequestHandler):
             # 视频：只把任务放进队列就回，抽帧打分在 worker 线程里慢慢跑
             detector = self.server.detector
             if not self.server.jobs or not detector.video_enabled:
-                return self._send(200, {'ok': False, 'unsupported': True, 'msg': '视频检测未启用'})
+                return self._send(200, {'ok': False, 'unsupported': True, 'msg': '视频检测未启用', 'engine': payload.get('engine', 'self')})
             if not detector.ffmpeg:
                 return self._send(200, {'ok': False, 'unsupported': True,
-                                        'msg': '服务端没有可用的 ffmpeg'})
+                                        'msg': '服务端没有可用的 ffmpeg', 'engine': payload.get('engine', 'self')})
             self._send(200, {'ok': True, 'job': self.server.jobs.submit(payload),
-                             'queue': self.server.jobs.depth()})
+                             'queue': self.server.jobs.depth(),
+                             'engine': payload.get('engine') if payload.get('engine') in ('ai', 'hybrid') else 'self'})
         except ValueError as exc:
-            self._send(400, {'ok': False, 'msg': str(exc)})
+            if payload.get('engine') == 'hybrid':
+                return self._send(400, {'ok': False, 'engine': 'hybrid', 'msg': '双重检测失败，结果未确认'})
+            ai = payload.get('engine') == 'ai'
+            msg = (str(exc) if isinstance(exc, AIError) else 'AI 检测失败，结果未确认') if ai else str(exc)
+            self._send(400, {'ok': False, 'msg': msg, 'engine': 'ai' if ai else 'self'})
         except Exception as exc:
+            if payload.get('engine') == 'hybrid':
+                log('%s 双重检测异常，结果未确认' % path)
+                return self._send(500, {'ok': False, 'engine': 'hybrid', 'msg': '双重检测异常，结果未确认'})
+            if payload.get('engine') == 'ai':
+                log('%s AI 检测异常，结果未确认' % path)
+                return self._send(500, {'ok': False, 'engine': 'ai', 'msg': 'AI 检测异常，结果未确认'})
             log('%s 异常：%s\n%s' % (path, exc, traceback.format_exc()))
             self._send(500, {'ok': False, 'msg': str(exc)})
 

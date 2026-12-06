@@ -1,5 +1,13 @@
 # 三项高风险修复的离线回归
 
+## AI 内容检测
+
+运行 `php tools/regression/ai_moderation.php` 和 `python -m unittest discover -s tools/nsfw -p "test*.py"`。PHP 需要 curl、mbstring 和 proc_open；Python 需要 Pillow，真实短视频测试还需要可用的 ffmpeg（支持 imageio-ffmpeg）。仅连接测试启动的本地假 HTTP 服务，不请求真实 AI，不读网站配置或业务数据库。
+
+覆盖配置校验、密钥保留/清除与脱敏、图片三档判断和异常策略、视频全部抽帧送检、任务/回调协议、同内容副本处置，以及过期 AI 任务停止重提交。双重检测还覆盖本机→AI执行顺序、各风险组合、模型缺失/部分失败、视频独立命中数和证据选择。Python 测试在没有 ffmpeg 时会跳过真实视频用例；不能将跳过等同于视频已验证。部署要求见 [AI 内容检测](../../docs/ai-content-check.md)。
+
+## 上传与删除
+
 运行 `php -n tools/regression/fatal_bugs.php`。仅在 CLI 执行，加载实际生产函数，使用内存数据库/存储桩和临时文件，不启动网站、不连接数据库或云端。覆盖数据库失败不删除、命名锁失败、秒传旧引用、事务回滚及幂等重试、直传快照校验和凭证重放，另调用实际 S3/OSS/COS 签名实现检查暂存 key 和大小限制。
 
 这些测试不替代真实 MySQL 并发、云端 SDK 和桶策略的集成验证。服务器需支持 MySQL 5.7.5+ 或支持多命名锁的 MariaDB；命名锁不可用时变更会返回忙/失败，不会无锁继续。订单表和用户表必须使用 InnoDB（安装脚本默认如此）。

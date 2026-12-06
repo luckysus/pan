@@ -241,6 +241,23 @@ case 'pageDelete':
 	exit(json_encode(['code'=>0, 'msg'=>'页面已删除', 'pages'=>layout_editor_page_list(), 'home'=>home_page_slug()], JSON_UNESCAPED_UNICODE));
 break;
 case 'set':
+	// AI 参数整组校验；任何错误都发生在本页第一笔配置写入之前。
+	$has_ai_settings = isset($_POST['green_check']);
+	foreach(array_keys($_POST) as $setting_key){
+		if(strpos((string)$setting_key, 'green_ai_') === 0)$has_ai_settings = true;
+	}
+	if($has_ai_settings){
+		include_once SYSTEM_ROOT.'ai_moderation.php';
+		$ai_validation = pan_ai_validate_settings($_POST, $conf);
+		if($ai_validation['errors']){
+			exit(json_encode(['code'=>-1, 'msg'=>htmlspecialchars(implode('；', $ai_validation['errors']), ENT_QUOTES, 'UTF-8')], JSON_UNESCAPED_UNICODE));
+		}
+		// 未填写的密钥由校验器保留，不能再把原始空输入写回覆盖它。
+		foreach(array_keys($_POST) as $setting_key){
+			if(strpos((string)$setting_key, 'green_ai_') === 0)unset($_POST[$setting_key]);
+		}
+		foreach($ai_validation['settings'] as $setting_key=>$setting_value)$_POST[$setting_key] = $setting_value;
+	}
 	if(isset($_POST['green_label_porn'])){
 		$_POST['green_label_porn'] = implode(',',$_POST['green_label_porn']);
 	}
@@ -733,12 +750,21 @@ case 'greenhealth':
 	if(!is_array($health) || empty($health['ok'])){
 		exit(json_encode(['code'=>-1, 'msg'=>'连不上检测服务（'.htmlspecialchars(green_self_url('health'), ENT_QUOTES, 'UTF-8').'）']));
 	}
+	include_once SYSTEM_ROOT.'ai_moderation.php';
+	$ai_settings = pan_ai_settings($conf);
+	$ai_formats = isset($health['ai']['formats']) && is_array($health['ai']['formats']) ? $health['ai']['formats'] : [];
+	$ai_ready = $ai_settings['green_ai_api'] !== '' && $ai_settings['green_ai_model'] !== '';
 	exit(json_encode([
 		'code' => 0,
 		'models' => isset($health['models']) ? count($health['models']) : 0,
 		'video' => !empty($health['video']),
 		'ffmpeg' => isset($health['ffmpeg']) ? $health['ffmpeg'] : '',
 		'queue' => isset($health['queue']) ? intval($health['queue']) : 0,
+		'engine' => isset($conf['green_check']) ? intval($conf['green_check']) : 0,
+		'ai_supported' => in_array($ai_settings['green_ai_format'], $ai_formats, true),
+		'hybrid_supported' => !empty($health['hybrid']),
+		'ai_configured' => $ai_ready,
+		'ai_model' => $ai_settings['green_ai_model'],
 	]));
 break;
 default:

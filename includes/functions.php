@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__.'/space.php';
+require_once __DIR__.'/ai_moderation.php';
 /*
  * 之前没有设置任何超时：一旦对方接口（快捷登录接口、IP归属地接口）不通或者很慢，
  * curl 会一直挂着占住 PHP 进程，用户多点几次就把进程池占满，整站跟着卡死。
@@ -2600,6 +2601,9 @@ function admin_setting_keys(){
 		'green_check_porn', 'green_check_region', 'green_check_terrorism', 'green_label_porn',
 		'green_self_api', 'green_self_token', 'green_self_block', 'green_self_review',
 		'green_self_timeout',
+		'green_ai_format', 'green_ai_api', 'green_ai_key', 'green_ai_model', 'green_ai_prompt',
+		'green_ai_timeout', 'green_ai_video_timeout', 'green_ai_max_tokens',
+		'green_ai_block', 'green_ai_review', 'green_ai_failopen',
 		'green_video', 'green_video_block', 'green_video_review', 'green_video_hit',
 		'green_video_interval', 'green_video_frames', 'green_video_maxlen',
 		'green_video_maxsize', 'green_video_timeout', 'green_video_shot',
@@ -4018,6 +4022,7 @@ function checkImage($hash, $ext, $ctx = []){
 	$score = 0;
 	$detail = '';
 	$verdict = '';
+	$log_error = false;
 
 	//云接口只能远程抓取，必须给一个公网访问得到的地址；自建服务在本机，路径和地址都行
 	$cloud = ($conf['green_check'] == 1 || $conf['green_check'] == 2);
@@ -4036,6 +4041,13 @@ function checkImage($hash, $ext, $ctx = []){
 		$verdict = $res['verdict'];
 		$score = $res['score'];
 		$detail = $res['detail'];
+	}elseif($conf['green_check'] == 4 || $conf['green_check'] == 5){
+		$engine = pan_ai_request_engine($conf);
+		$res = checkImage_ai($hash, $src);
+		$verdict = $res['verdict'];
+		$score = $res['score'];
+		$detail = $res['detail'];
+		$log_error = !empty($res['error']);
 	}else{
 		return '';
 	}
@@ -4046,7 +4058,7 @@ function checkImage($hash, $ext, $ctx = []){
 		'engine' => $engine,
 		'score' => $score,
 		'detail' => $detail,
-		'verdict' => $verdict === '' ? 'pass' : $verdict,
+		'verdict' => $log_error ? 'error' : ($verdict === '' ? 'pass' : $verdict),
 		'ms' => intval((microtime(true) - $started) * 1000),
 		'hash' => $hash,
 		'type' => $ext,
@@ -4197,7 +4209,7 @@ function green_notify_send($row){
 	$site = isset($conf['title']) && $conf['title'] !== '' ? $conf['title'] : '本站';
 	$what = $verdict === 'block' ? '已拦截' : '待人工复核';
 	$name = isset($row['name']) && $row['name'] !== '' ? (string)$row['name'] : '（未记录文件名）';
-	$engine_text = ['aliyun'=>'阿里云', 'qcloud'=>'腾讯云', 'self'=>'自建模型（图片）', 'self-video'=>'自建模型（视频）'];
+	$engine_text = ['aliyun'=>'阿里云', 'qcloud'=>'腾讯云', 'self'=>'自建模型（图片）', 'self-video'=>'自建模型（视频）', 'ai'=>'AI视觉（图片）', 'ai-video'=>'AI视觉（视频）', 'hybrid'=>'本机+AI双检（图片）', 'hybrid-video'=>'本机+AI双检（视频）'];
 	$engine = isset($row['engine']) ? (string)$row['engine'] : '';
 	$engine = isset($engine_text[$engine]) ? $engine_text[$engine] : ($engine === '' ? '未知' : $engine);
 
@@ -4419,12 +4431,12 @@ function green_self_request($endpoint, $payload = null, $timeout = 5){
 	curl_close($ch);
 
 	if($body === false){
-		writeLog('检测服务连不上（'.$url.'）：'.$error);
+		writeLog(pan_ai_redact('检测服务连不上（'.$url.'）：'.$error, $conf));
 		return null;
 	}
 	$json = json_decode($body, true);
 	if(!is_array($json)){
-		writeLog('检测服务返回异常（HTTP '.$status.'）：'.substr((string)$body, 0, 200));
+		writeLog(pan_ai_redact('检测服务返回异常（HTTP '.$status.'）：'.substr((string)$body, 0, 200), $conf));
 		return null;
 	}
 	//404 之类也要把 body 带回去，调用方靠它区分「任务不存在」和「服务挂了」
@@ -4444,9 +4456,12 @@ function green_self_request($endpoint, $payload = null, $timeout = 5){
 function checkVideo($hash, $ext, $ctx = []){
 	global $conf, $DB;
 	//视频只有自建服务支持。云厂商的视频审核是另一套按量计费的异步接口，没接
-	if(empty($conf['green_video']) || intval($conf['green_check']) != 3)return false;
+	if(!pan_ai_video_enabled($conf))return false;
+	$request_engine = pan_ai_request_engine($conf);
+	$is_ai = $request_engine !== 'self';
+	$release_error = $request_engine === 'self' || ($request_engine === 'ai' && pan_ai_value($conf, 'green_ai_failopen', '0') === '1');
 
-	$base = ['engine'=>'self-video', 'hash'=>$hash, 'type'=>$ext] + $ctx;
+	$base = ['engine'=>$request_engine.'-video', 'hash'=>$hash, 'type'=>$ext] + $ctx;
 	$maxsize = isset($conf['green_video_maxsize']) ? intval($conf['green_video_maxsize']) : 2048;
 	$size = isset($ctx['size']) ? intval($ctx['size']) : 0;
 	if($maxsize > 0 && $size > $maxsize * 1024 * 1024){
@@ -4464,7 +4479,7 @@ function checkVideo($hash, $ext, $ctx = []){
 		 * 所以放行并留下日志，让站长在检测记录里看得见——除非站长本来就要求人工审所有视频。
 		 */
 		add_green_log(['verdict'=>'error', 'detail'=>'当前存储方式取不到文件地址'] + $base);
-		if($conf['videoreview'] != 1){
+		if($conf['videoreview'] != 1 && $release_error){
 			$DB->exec("UPDATE `pre_file` SET `block`=0 WHERE `hash`=:hash AND `block`=2", [':hash'=>$hash]);
 			layout_cache_bump();
 		}
@@ -4475,19 +4490,20 @@ function checkVideo($hash, $ext, $ctx = []){
 	//没有它的话，任何人都能往 green_cb.php 打一个「合规」结果，把待审的文件放出来
 	$cbkey = bin2hex(random_bytes(16));
 	$ok = $DB->exec("INSERT INTO `pre_greenjob` (`file_id`,`hash`,`name`,`type`,`job`,`cbkey`,`status`,`tries`,`uid`,`ip`,`addtime`,`updatetime`)"
-		." VALUES (:file_id,:hash,:name,:type,'',:cbkey,0,0,:uid,:ip,NOW(),NOW())", [
+		." VALUES (:file_id,:hash,:name,:type,:job,:cbkey,0,0,:uid,:ip,NOW(),NOW())", [
 		':file_id' => isset($ctx['id']) ? intval($ctx['id']) : 0,
 		':hash' => $hash,
 		':name' => isset($ctx['name']) ? mb_substr((string)$ctx['name'], 0, 250, 'UTF-8') : '',
 		':type' => $ext,
 		':cbkey' => $cbkey,
+		':job' => pan_ai_job_store('', $request_engine),
 		':uid' => isset($ctx['uid']) ? intval($ctx['uid']) : 0,
 		':ip' => isset($ctx['ip']) ? (string)$ctx['ip'] : '',
 	]);
 	if($ok === false){
 		//1020 版才有这张表，没跑升级的站点就当视频检测没开，别把上传拖下水
 		writeLog('video green check: pre_greenjob 写入失败，可能没执行数据库升级');
-		if($conf['videoreview'] != 1){
+		if($conf['videoreview'] != 1 && $release_error){
 			$DB->exec("UPDATE `pre_file` SET `block`=0 WHERE `hash`=:hash AND `block`=2", [':hash'=>$hash]);
 			layout_cache_bump();
 		}
@@ -4497,7 +4513,7 @@ function checkVideo($hash, $ext, $ctx = []){
 
 	$res = checkVideo_submit($hash, $ext, $src, $cbkey);
 	if(is_array($res) && !empty($res['job'])){
-		$DB->exec("UPDATE `pre_greenjob` SET `job`=:job,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':job'=>(string)$res['job'], ':id'=>$id]);
+		$DB->exec("UPDATE `pre_greenjob` SET `job`=:job,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':job'=>pan_ai_job_store($res['job'], $request_engine), ':id'=>$id]);
 		return true;
 	}
 	if(is_array($res) && !empty($res['unsupported'])){
@@ -4506,11 +4522,11 @@ function checkVideo($hash, $ext, $ctx = []){
 		 * 每个视频都要先挂 30 分钟等超时太蠢，直接放行并把原因记下来。
 		 * 后台设置页那行「检测服务状态」会同时显示成红字。
 		 */
-		green_video_give_up($id, $hash, $ext, $ctx, isset($res['msg']) ? (string)$res['msg'] : '服务端不支持视频检测');
+		green_video_give_up($id, $hash, $ext, $ctx, isset($res['msg']) ? (string)$res['msg'] : '服务端不支持视频检测', $base['engine']);
 		return false;
 	}
 	//没提交上去（服务没起来、队列满了），任务留在库里，交给轮询重试
-	writeLog('video green check 提交失败：'.(is_array($res) && isset($res['msg']) ? $res['msg'] : '检测服务无响应'));
+	writeLog(pan_ai_redact('video green check 提交失败：'.(is_array($res) && isset($res['msg']) ? $res['msg'] : '检测服务无响应'), $conf));
 	return false;
 }
 
@@ -4518,20 +4534,22 @@ function checkVideo($hash, $ext, $ctx = []){
  * 检测服务明确表示做不了（没装 ffmpeg 之类）时的收尾：任务标成失败，文件放行。
  * 这类问题不会自己好，每个视频都挂到超时才放没有任何意义，还会让站长以为在审核。
  */
-function green_video_give_up($job_id, $hash, $ext, $ctx, $msg){
+function green_video_give_up($job_id, $hash, $ext, $ctx, $msg, $engine = 'self-video'){
 	global $DB, $conf;
 	$DB->exec("UPDATE `pre_greenjob` SET `status`=2,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job_id]);
-	add_green_log(['engine'=>'self-video', 'hash'=>$hash, 'type'=>$ext,
-		'verdict'=>'error', 'detail'=>mb_substr($msg, 0, 100, 'UTF-8')] + $ctx);
-	if($conf['videoreview'] != 1){
+	$msg = pan_ai_redact($msg, $conf);
+	add_green_log(['engine'=>$engine, 'hash'=>$hash, 'type'=>$ext,
+		'verdict'=>'error', 'detail'=>$msg] + $ctx);
+	$release = $engine === 'self-video' || ($engine === 'ai-video' && pan_ai_value($conf, 'green_ai_failopen', '0') === '1');
+	if($conf['videoreview'] != 1 && $release){
 		$DB->exec("UPDATE `pre_file` SET `block`=0 WHERE `hash`=:hash AND `block`=2", [':hash'=>$hash]);
 		layout_cache_bump();
 	}
-	writeLog('video green check 不可用，已放行：'.$msg);
+	writeLog('video green check 不可用，'.($release && $conf['videoreview'] != 1 ? '按配置放行' : '保留人工审核').'：'.$msg);
 }
 
 //把一个视频任务丢给检测服务。阈值和抽帧参数每次都随请求发过去，后台改完立刻生效
-function checkVideo_submit($hash, $ext, $src, $cbkey){
+function checkVideo_submit($hash, $ext, $src, $cbkey, $engine = null){
 	global $conf, $siteurl;
 	$apiurl = $conf['apiurl'] ? $conf['apiurl'] : $siteurl;
 	$payload = $src + [
@@ -4543,7 +4561,19 @@ function checkVideo_submit($hash, $ext, $src, $cbkey){
 		'max_duration' => isset($conf['green_video_maxlen']) ? intval($conf['green_video_maxlen']) : 7200,
 		'callback' => $apiurl.'green_cb.php?k='.$cbkey,
 	];
-	return green_self_request('check_video', $payload, 10);
+	$request_engine = $engine === null ? pan_ai_request_engine($conf) : $engine;
+	if(in_array($request_engine, ['ai','hybrid'], true)){
+		try{
+			$ai = pan_ai_payload($conf);
+			// 视频保留原来的视频阈值、采样间隔和最大帧数。
+			$payload['engine'] = $request_engine; $payload['ai'] = $ai['ai'];
+		}catch(Exception $e){
+			return ['ok'=>false, 'unsupported'=>true, 'engine'=>$request_engine, 'msg'=>pan_ai_redact($e->getMessage(), $conf)];
+		}
+	}
+	$res = green_self_request('check_video', $payload, 10);
+	if(is_array($res) && isset($res['job']) && (!is_string($res['job']) || !preg_match('/\A[a-zA-Z0-9_-]{1,61}\z/', $res['job'])))return ['ok'=>false, 'msg'=>'检测服务返回的任务号无效'];
+	return $res;
 }
 
 //证据帧存哪儿。目录里带 .htaccess 和空 index.html，别让人直接从 URL 翻这些图
@@ -4584,18 +4614,34 @@ function green_shot_save($b64){
 function apply_video_verdict($job, $res){
 	global $DB, $conf;
 	$hash = (string)$job['hash'];
+	$engine = pan_ai_video_engine($job, $res);
+	$ai_error = $engine === 'ai-video' && !pan_ai_video_valid($res);
+	if($engine === 'hybrid-video'){
+		$res = pan_ai_hybrid_result($res, $conf, true);
+		$ai_error = !empty($res['error']) && $res['verdict'] !== 'block';
+	}
+	if($ai_error && $engine !== 'hybrid-video'){
+		$res['verdict'] = pan_ai_value($conf, 'green_ai_failopen', '0') === '1' ? 'pass' : 'review';
+		$res['msg'] = pan_ai_redact('AI 检测未取得有效结果：'.(isset($res['msg']) && is_scalar($res['msg']) ? $res['msg'] : '评分、依据或服务版本不正确'), $conf);
+	}
 	$verdict = isset($res['verdict']) ? (string)$res['verdict'] : 'pass';
 	if(!in_array($verdict, ['pass', 'review', 'block'], true))$verdict = 'review';
 
 	$shot = '';
 	if(!empty($res['shot']) && !empty($conf['green_video_shot']))$shot = green_shot_save($res['shot']);
 
-	$parts = [];
-	if(isset($res['detail']) && is_array($res['detail'])){
+	$parts = $engine === 'hybrid-video' ? [$res['detail_text']] : [];
+	if($engine !== 'hybrid-video' && isset($res['detail']) && is_array($res['detail'])){
 		foreach($res['detail'] as $name => $value){
 			if(is_numeric($value))$parts[] = $name.'='.round(floatval($value), 4);
 		}
+		if($engine === 'ai-video' && isset($res['detail']['ai']) && is_array($res['detail']['ai'])){
+			$ai = $res['detail']['ai'];
+			if(isset($ai['model']) && is_scalar($ai['model']))$parts[] = 'AI '.$ai['model'];
+			if(isset($ai['reason']) && is_scalar($ai['reason']))$parts[] = $ai['reason'];
+		}
 	}
+	if($engine === 'ai-video' && isset($res['reason']) && is_scalar($res['reason']))$parts[] = $res['reason'];
 	if(!empty($res['duration']))$parts[] = '时长'.intval($res['duration']).'秒';
 	if(!empty($res['msg']))$parts[] = (string)$res['msg'];
 
@@ -4605,10 +4651,10 @@ function apply_video_verdict($job, $res){
 		'name' => $job['name'],
 		'type' => $job['type'],
 		'hash' => $hash,
-		'engine' => 'self-video',
+		'engine' => $engine,
 		'score' => isset($res['score']) ? floatval($res['score']) : 0,
-		'detail' => implode('  ', $parts),
-		'verdict' => $verdict,
+		'detail' => in_array($engine, ['ai-video','hybrid-video'], true) ? pan_ai_redact(implode('  ', $parts), $conf) : implode('  ', $parts),
+		'verdict' => $ai_error ? 'error' : $verdict,
 		'ms' => isset($res['ms']) ? intval($res['ms']) : 0,
 		'frames' => $frames,
 		'hit_at' => isset($res['hit_at']) ? intval($res['hit_at']) : 0,
@@ -4649,7 +4695,7 @@ function apply_video_verdict($job, $res){
  */
 function green_video_poll($limit = 10){
 	global $DB, $conf;
-	if(intval($conf['green_check']) != 3 || empty($conf['green_video']))return 0;
+	if(!pan_ai_video_enabled($conf))return 0;
 	$rows = $DB->getAll("SELECT * FROM `pre_greenjob` WHERE `status`=0 ORDER BY `id` ASC LIMIT ".intval($limit));
 	if(!is_array($rows) || !$rows)return 0;
 
@@ -4659,30 +4705,42 @@ function green_video_poll($limit = 10){
 	foreach($rows as $job){
 		$expired = (time() - strtotime($job['addtime'])) > $timeout * 60;
 		$res = null;
-		if($job['job'] === ''){
+		$job_engine = pan_ai_video_engine($job);
+		$request_engine = substr($job_engine, 0, -6);
+		$is_ai = in_array($job_engine, ['ai-video','hybrid-video'], true);
+		// AI jobs may incur a paid call for every frame. Check the deadline before
+		// retrying submission or polling a missing result, so repeated service restarts
+		// cannot keep an expired job alive (and repeatedly charge for the same video).
+		if($is_ai && $expired){
+			apply_video_verdict($job, ['verdict'=>'review', 'msg'=>'超过 '.$timeout.' 分钟没有检测结果，按 AI 异常策略处理']);
+			$DB->exec("UPDATE `pre_greenjob` SET `status`=3,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
+			$done++;
+			continue;
+		}
+		if(pan_ai_job_id($job['job']) === ''){
 			//当初就没提交上去，重试一次
 			$src = green_file_source($job['hash'], $job['type'], ['id'=>intval($job['file_id']), 'name'=>$job['name']], ['no_view'=>true]);
 			if($src){
-				$sub = checkVideo_submit($job['hash'], $job['type'], $src, $job['cbkey']);
+				$sub = checkVideo_submit($job['hash'], $job['type'], $src, $job['cbkey'], $request_engine);
 				if(is_array($sub) && !empty($sub['job'])){
-					$DB->exec("UPDATE `pre_greenjob` SET `job`=:job,`tries`=`tries`+1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':job'=>(string)$sub['job'], ':id'=>$job['id']]);
+					$DB->exec("UPDATE `pre_greenjob` SET `job`=:job,`tries`=`tries`+1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':job'=>pan_ai_job_store($sub['job'], $request_engine), ':id'=>$job['id']]);
 					continue;
 				}
 				if(is_array($sub) && !empty($sub['unsupported'])){
 					//服务端做不了，别再挂着等超时了
 					green_video_give_up($job['id'], $job['hash'], $job['type'],
 						['id'=>$job['file_id'], 'name'=>$job['name'], 'uid'=>$job['uid'], 'ip'=>$job['ip']],
-						isset($sub['msg']) ? (string)$sub['msg'] : '服务端不支持视频检测');
+						isset($sub['msg']) ? (string)$sub['msg'] : '服务端不支持视频检测', $job_engine);
 					$done++;
 					continue;
 				}
 			}
 		}else{
-			$res = green_self_request('result?job='.urlencode($job['job']), null, 5);
+			$res = green_self_request('result?job='.urlencode(pan_ai_job_id($job['job'])), null, 5);
 		}
 
 		if(is_array($res) && isset($res['status'])){
-			if($res['status'] === 'done'){
+			if($res['status'] === 'done' || ($job_engine === 'hybrid-video' && pan_ai_hybrid_video_block($res, $conf))){
 				apply_video_verdict($job, $res);
 				$DB->exec("UPDATE `pre_greenjob` SET `status`=1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
 				$done++;
@@ -4690,20 +4748,20 @@ function green_video_poll($limit = 10){
 			}
 			if($res['status'] === 'error' && $job['tries'] >= 2){
 				//试了三次都解不开：交给人工，别放行。文件保持 block=2
-				apply_video_verdict($job, ['verdict'=>'review', 'msg'=>'检测失败：'.substr(isset($res['msg']) ? (string)$res['msg'] : '', 0, 100)]);
+				apply_video_verdict($job, ['verdict'=>'review', 'msg'=>'检测失败：'.pan_ai_redact(isset($res['msg']) ? $res['msg'] : '', $conf), 'engine'=>isset($res['engine']) ? $res['engine'] : 'self']);
 				$DB->exec("UPDATE `pre_greenjob` SET `status`=2,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
 				continue;
 			}
 			//queued / running：还在跑，下次再来看
 		}elseif(is_array($res) && intval($res['_status']) === 404){
 			//结果过期了，或者检测服务重启过，任务丢了。下一轮当没提交过重新排队
-			$DB->exec("UPDATE `pre_greenjob` SET `job`='',`tries`=`tries`+1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
+			$DB->exec("UPDATE `pre_greenjob` SET `job`=:job,`tries`=`tries`+1,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':job'=>pan_ai_job_store('', $request_engine), ':id'=>$job['id']]);
 			continue;
 		}
 
 		if($expired){
 			//超时兜底：宁可漏检也不能让文件永远出不来，这是先挂起策略必须配的安全阀
-			apply_video_verdict($job, ['verdict'=>'pass', 'msg'=>'超过 '.$timeout.' 分钟没有检测结果，自动放行']);
+			apply_video_verdict($job, ['verdict'=>$is_ai ? 'review' : 'pass', 'msg'=>'超过 '.$timeout.' 分钟没有检测结果，'.($is_ai ? '按 AI 异常策略处理' : '自动放行')]);
 			$DB->exec("UPDATE `pre_greenjob` SET `status`=3,`updatetime`=NOW() WHERE `id`=:id LIMIT 1", [':id'=>$job['id']]);
 			$done++;
 			continue;
@@ -4720,7 +4778,7 @@ function green_video_poll($limit = 10){
  */
 function green_video_poll_tick(){
 	global $DB, $conf;
-	if(intval($conf['green_check']) != 3 || empty($conf['green_video']))return;
+	if(!pan_ai_video_enabled($conf))return;
 	$last = isset($conf['green_poll_time']) ? intval($conf['green_poll_time']) : 0;
 	if(time() - $last < 60)return;
 	$conf['green_poll_time'] = time();
@@ -4736,6 +4794,25 @@ function green_video_poll_tick(){
  * 服务连不上、超时、返回看不懂，一律当没命中放行——不能因为检测服务挂了就把正常
  * 上传卡死，宁可漏检也不能误伤，出了什么事日志里有记录。
  */
+function checkImage_ai($hash, $src){
+	global $conf;
+	$hybrid = pan_ai_request_engine($conf) === 'hybrid';
+	if(!is_array($src))return $hybrid ? pan_ai_hybrid_image_result(null, $conf) : pan_ai_image_failure('取不到文件地址', $conf);
+	try{
+		$payload = $hybrid ? pan_ai_hybrid_payload($conf) : pan_ai_payload($conf);
+		$timeout = (int)$payload['ai']['timeout'] + 10 + ($hybrid ? max(1, (int)pan_ai_value($conf, 'green_self_timeout', '5')) : 0);
+		$json = green_self_request('check', $src + $payload, $timeout);
+		if($hybrid)return pan_ai_hybrid_image_result($json, $conf);
+		if(!is_array($json) || empty($json['ok'])){
+			$message = is_array($json) && isset($json['msg']) && is_scalar($json['msg']) ? $json['msg'] : '检测服务无响应';
+			return pan_ai_image_failure(pan_ai_redact($message, $conf), $conf);
+		}
+		return pan_ai_image_result($json, $conf);
+	}catch(Exception $e){
+		return $hybrid ? pan_ai_hybrid_image_result(null, $conf) : pan_ai_image_failure(pan_ai_redact($e->getMessage(), $conf), $conf);
+	}
+}
+
 function checkImage_self($hash, $src){
 	global $conf;
 	if(!is_array($src)){
@@ -5031,7 +5108,7 @@ function replace_file_record($old, $name, $hash, $size, $ext, $uid, $ip, $source
 	if(in_array($ext,$type_video)){
 		//覆盖上传换的是内容，必须和新上传一样重新过一遍审，否则先传正常视频、事后覆盖成
 		//违规内容就能绕过检测
-		$video_check = (intval($conf['green_check'])==3 && !empty($conf['green_video']));
+		$video_check = pan_ai_video_enabled($conf);
 		if($conf['videoreview']==1 || $video_check){
 			$DB->exec("UPDATE `pre_file` SET `block`=2 WHERE `id`=:id LIMIT 1", [':id'=>$id]);
 		}
@@ -5173,7 +5250,7 @@ function create_file_record($name, $hash, $size, $ext, $hide, $pwd, $uid, $ip, $
 		 * 检测服务里异步跑，跑完由 green_cb.php 的回调或轮询来放行/封禁。
 		 * 挂起期间前台下载不了，file.php 会显示「需审核通过后才能在线播放和下载」。
 		 */
-		$video_check = (intval($conf['green_check'])==3 && !empty($conf['green_video']));
+		$video_check = pan_ai_video_enabled($conf);
 		if($conf['videoreview']==1 || $video_check){
 			$DB->exec("UPDATE `pre_file` SET `block`=2 WHERE `id`='{$id}' LIMIT 1");
 		}

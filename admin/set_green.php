@@ -45,7 +45,7 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                 <form onsubmit="return saveSetting(this)" method="post" class="form-horizontal" role="form">
                     <div class="mb-4">
                         <label class="form-label" for="green_check"><b>图片违规检测</b></label>
-                        <select name="green_check" class="form-select" default="<?php echo $conf['green_check']?>"><option value="0">关闭</option><option value="1">阿里云内容安全接口</option><option value="2">腾讯云内容安全接口</option><option value="3">自建检测服务（本机模型）</option></select>
+                        <select name="green_check" class="form-select" default="<?php echo $conf['green_check']?>"><option value="0">关闭</option><option value="1">阿里云内容安全接口</option><option value="2">腾讯云内容安全接口</option><option value="3">自建检测服务（本机模型）</option><option value="4">AI 视觉检测</option><option value="5">本机 + AI 双重检测</option></select>
                     </div>
                     <div id="green_aliyun" style="<?php echo $conf['green_check']!='1'?'display:none;':null; ?>">
                         <div class="mb-4">
@@ -105,7 +105,8 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                             <select name="green_check_region" class="form-select" default="<?php echo $conf['green_check_region']?>"><option value="ap-beijing">华北地区(北京)</option><option value="ap-shanghai">华东地区(上海)</option><option value="ap-guangzhou">华南地区(广州)</option><option value="ap-mumbai">亚太南部(孟买)</option><option value="ap-singapore">亚太东南(新加坡)</option><option value="eu-frankfurt">欧洲地区(法兰克福)</option><option value="na-ashburn">美国东部(弗吉尼亚)</option><option value="na-siliconvalley">美国西部(硅谷)</option></select><font color="green">你可以选择一个离本站服务器最近的以提升检测速度</font>
                         </div>
                     </div>
-                    <div id="green_self" style="<?php echo $conf['green_check']!='3'?'display:none;':null; ?>">
+                    <?php include __DIR__.'/partials/green_ai.php'; ?>
+                    <div id="green_local" style="<?php echo !in_array((string)$conf['green_check'], ['3','4','5'], true)?'display:none;':null; ?>">
                         <div class="mb-4">
                             <label class="form-label" for="green_self_api"><b>检测服务地址</b></label>
                             <input type="text" class="form-control form-control-lg" name="green_self_api" value="<?php echo htmlspecialchars(isset($conf['green_self_api'])?$conf['green_self_api']:'', ENT_QUOTES, 'UTF-8'); ?>" placeholder="http://127.0.0.1:9012/check">
@@ -115,6 +116,7 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                             <label class="form-label" for="green_self_token"><b>访问令牌</b></label>
                             <input type="text" class="form-control form-control-lg" name="green_self_token" value="<?php echo htmlspecialchars(isset($conf['green_self_token'])?$conf['green_self_token']:'', ENT_QUOTES, 'UTF-8'); ?>" placeholder="选填，与 config.json 里的 token 保持一致">
                         </div>
+                        <div id="green_self" style="<?php echo !in_array((string)$conf['green_check'], ['3','5'], true)?'display:none;':null; ?>">
                         <div class="mb-4">
                             <label class="form-label" for="green_self_block"><b>直接封禁阈值</b></label>
                             <input type="text" class="form-control form-control-lg" name="green_self_block" value="<?php echo htmlspecialchars(isset($conf['green_self_block']) && $conf['green_self_block']!==''?$conf['green_self_block']:'0.85', ENT_QUOTES, 'UTF-8'); ?>" placeholder="0.85">
@@ -128,12 +130,13 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                         <div class="mb-4">
                             <label class="form-label" for="green_self_timeout"><b>超时时间（秒）</b></label>
                             <input type="text" class="form-control form-control-lg" name="green_self_timeout" value="<?php echo htmlspecialchars(isset($conf['green_self_timeout']) && $conf['green_self_timeout']!==''?$conf['green_self_timeout']:'5', ENT_QUOTES, 'UTF-8'); ?>" placeholder="5">
-                            <font color="green">检测服务没起来或者超时，一律放行不拦，不会因为它挂了就让用户传不了图</font>
+                            <font color="green">单独本机模式中服务不可用或超时放行；双重检测模式异常固定转人工。</font>
+                        </div>
                         </div>
                         <div class="mb-4">
                             <label class="form-label" for="green_video"><b>视频违规检测</b></label>
                             <select name="green_video" class="form-select" default="<?php echo isset($conf['green_video'])?$conf['green_video']:0?>"><option value="0">关闭</option><option value="1">开启</option></select>
-                            <font color="green">抽帧送进同一套模型判分。视频是<b>先挂起再放行</b>：传完先标成待审核，检测跑完自动放行或封禁，不卡上传。</font>
+                            <font color="green">沿用当前抽帧设置，支持本机、AI 或双重检测。双重模式两个阶段都执行，两边都通过才放行。</font>
                             <div id="greenhealth" class="mt-1 text-muted">检测服务状态查询中…</div>
                         </div>
                         <div id="green_video_" style="<?php echo empty($conf['green_video'])?'display:none;':null; ?>">
@@ -154,12 +157,12 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                             <div class="mb-4">
                                 <label class="form-label" for="green_video_interval"><b>抽帧间隔（秒）</b></label>
                                 <input type="text" class="form-control form-control-lg" name="green_video_interval" value="<?php echo htmlspecialchars(isset($conf['green_video_interval']) && $conf['green_video_interval']!==''?$conf['green_video_interval']:'5', ENT_QUOTES, 'UTF-8'); ?>" placeholder="5">
-                                <font color="green">调小查得细但慢，一帧在 CPU 上要一两百毫秒</font>
+                                <font color="green">调小查得细，耗时也增加。AI 模式会逐一检测每张成功抽到的画面。</font>
                             </div>
                             <div class="mb-4">
                                 <label class="form-label" for="green_video_frames"><b>最多抽取帧数</b></label>
                                 <input type="text" class="form-control form-control-lg" name="green_video_frames" value="<?php echo htmlspecialchars(isset($conf['green_video_frames']) && $conf['green_video_frames']!==''?$conf['green_video_frames']:'40', ENT_QUOTES, 'UTF-8'); ?>" placeholder="40">
-                                <font color="green">封顶，长片子按这个数在全片上均匀取。40 帧两套模型大概 15~25 秒</font>
+                                <font color="green">长片按这个数量在全片均匀抽取。AI 模式不会提前停止，费用随帧数增加。</font>
                             </div>
                             <div class="mb-4">
                                 <label class="form-label" for="green_video_maxlen"><b>跳过超长视频（秒）</b></label>
@@ -172,9 +175,9 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
                                 <font color="green">同上，超过就转人工。0 为不限制</font>
                             </div>
                             <div class="mb-4">
-                                <label class="form-label" for="green_video_timeout"><b>待检超时自动放行（分钟）</b></label>
+                                <label class="form-label" for="green_video_timeout"><b>待检超时时间（分钟）</b></label>
                                 <input type="text" class="form-control form-control-lg" name="green_video_timeout" value="<?php echo htmlspecialchars(isset($conf['green_video_timeout']) && $conf['green_video_timeout']!==''?$conf['green_video_timeout']:'30', ENT_QUOTES, 'UTF-8'); ?>" placeholder="30">
-                                <font color="red">这一条是安全阀，别关。</font><font color="green">视频先挂起再放行，检测服务要是挂了，所有视频会永远卡在待审核，等于上传功能作废。超过这个时间还没结果的一律放行并记日志</font>
+                                <font color="green">包括排队在内的等待时间。单独本机模式超时放行；单独 AI 按失败处理设置执行；双重检测异常固定转人工。</font>
                             </div>
                             <div class="mb-4">
                                 <label class="form-label" for="green_video_shot"><b>保存证据帧</b></label>
@@ -209,48 +212,9 @@ $green_label_terrorism = explode(',', $conf['green_label_terrorism']);
     </div>
 </div>
 <?php include 'foot.php';?>
-<script>
-    $("select[name='green_check']").change(function(){
-        var v = $(this).val();
-        $("#green_aliyun").toggle(v == 1);
-        $("#green_qcloud").toggle(v == 2);
-        $("#green_self").toggle(v == 3);
-    });
-    $("select[name='green_video']").change(function(){
-        $("#green_video_").toggle($(this).val() == 1);
-    });
-    //问一次检测服务自己：模型加载了几个、有没有 ffmpeg。
-    //视频检测依赖 ffmpeg，装没装从网站这边完全看不出来，只能问它
-    $.getJSON("./ajax.php?act=greenhealth", function(r){
-        if(r.code != 0){
-            $("#greenhealth").html('<b class="text-danger">检测服务连不上</b>：'+(r.msg||''));
-            return;
-        }
-        var s = '已加载 '+r.models+' 个模型，队列 '+r.queue;
-        if(r.video){
-            s += '，<b class="text-success">视频检测可用</b>（ffmpeg '+r.ffmpeg+'）';
-        }else{
-            s += '，<b class="text-danger">视频检测不可用</b>：服务端没有 ffmpeg，开了也不会工作';
-        }
-        $("#greenhealth").html(s);
-    }).fail(function(){
-        $("#greenhealth").html('<span class="text-danger">检测服务状态查不到</span>');
-    });
-    $("select[name='green_check_porn']").change(function(){
-        if($(this).val() == 1){
-            $("#green_check_porn_").show();
-        }else{
-            $("#green_check_porn_").hide();
-        }
-    });
-    $("select[name='green_check_terrorism']").change(function(){
-        if($(this).val() == 1){
-            $("#green_check_terrorism_").show();
-        }else{
-            $("#green_check_terrorism_").hide();
-        }
-    });
-</script>
+<link rel="stylesheet" href="../assets/css/ai-moderation.css?v=1"/>
+<script src="../assets/js/green-settings.js?v=2"></script>
+<script>if(window.PanGreenSettings)window.PanGreenSettings.scan();</script>
 <script>
     var items = $("select[default]");
     for (i = 0; i < items.length; i++) {

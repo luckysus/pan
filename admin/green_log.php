@@ -59,9 +59,9 @@ $verdict_text = [
 	'pass' => '<span class="admin-tag t-ok">放行</span>',
 	'error' => '<span class="admin-tag t-mute">检测失败</span>',
 ];
-$engine_text = ['aliyun'=>'阿里云', 'qcloud'=>'腾讯云', 'self'=>'自建模型', 'self-video'=>'自建模型<br/>视频抽帧'];
+$engine_text = ['aliyun'=>'阿里云', 'qcloud'=>'腾讯云', 'self'=>'自建模型', 'self-video'=>'自建模型<br/>视频抽帧', 'ai'=>'AI 视觉检测', 'ai-video'=>'AI 视觉检测<br/>视频抽帧', 'hybrid'=>'本机 + AI<br/>双重检测', 'hybrid-video'=>'本机 + AI<br/>视频双重检测'];
 //这两个引擎会给出 0~1 的分数，云接口只有命中/不命中，分数列对它们没意义
-$scored_engines = ['self', 'self-video'];
+$scored_engines = ['self', 'self-video', 'ai', 'ai-video', 'hybrid', 'hybrid-video'];
 
 /*
  * 顶部概况。整页渲染和 AJAX 刷新共用，保证两边一致
@@ -79,7 +79,16 @@ function render_greenlog_stats(){
 	];
 	$block_line = isset($conf['green_self_block']) && $conf['green_self_block'] !== '' ? $conf['green_self_block'] : '0.85';
 	$review_line = isset($conf['green_self_review']) && $conf['green_self_review'] !== '' ? $conf['green_self_review'] : '0.6';
-	$is_self = isset($conf['green_check']) && $conf['green_check'] == 3;
+	$is_ai = isset($conf['green_check']) && $conf['green_check'] == 4;
+	$is_hybrid = isset($conf['green_check']) && $conf['green_check'] == 5;
+	$local_block = $block_line; $local_review = $review_line;
+	if($is_ai || $is_hybrid){
+		include_once SYSTEM_ROOT.'ai_moderation.php';
+		$ai_settings = pan_ai_settings($conf);
+		$block_line = $ai_settings['green_ai_block'];
+		$review_line = $ai_settings['green_ai_review'];
+	}
+	$is_self = isset($conf['green_check']) && in_array((string)$conf['green_check'], ['3', '4', '5'], true);
 	$video_on = $is_self && !empty($conf['green_video']);
 	//还没出结果的视频任务。这个数长期不降，基本就是回调没通、检测服务挂了
 	$queued = $video_on ? intval($DB->getColumn("SELECT count(*) FROM pre_greenjob WHERE status=0")) : 0;
@@ -102,12 +111,15 @@ function render_greenlog_stats(){
     <div class="col-xs-6 col-sm-4 col-md-2"><div class="greenlog-stat<?php echo $stat['error'] > 0 ? ' is-bad' : ''?>"><strong><?php echo $stat['error']?></strong><span>24 小时内检测失败</span></div></div>
     <div class="col-xs-6 col-sm-4 col-md-2"><div class="greenlog-stat"><strong><?php echo $stat['avgms']?><small> ms</small></strong><span>平均耗时</span></div></div>
   </div>
-<?php if($is_self){?>
-  <p class="greenlog-line">图片阈值：评分 <b><?php echo htmlspecialchars($block_line, ENT_QUOTES, 'UTF-8')?></b> 以上直接拦截，<b><?php echo htmlspecialchars($review_line, ENT_QUOTES, 'UTF-8')?></b> 以上转人工。改阈值在<a href="./set.php?mod=green">内容检测设置</a>。</p>
+<?php if($is_hybrid){?>
+  <p class="greenlog-line">双重检测：本机先检，再交 AI；分别判定后取更严格结果，任一方拦截就拦截，任一方待复核或异常就转人工，只有双方通过才放行。图片阈值（拦截 / 人工）：本机 <b><?php echo htmlspecialchars((string)$local_block, ENT_QUOTES, 'UTF-8')?> / <?php echo htmlspecialchars((string)$local_review, ENT_QUOTES, 'UTF-8')?></b>，AI <b><?php echo htmlspecialchars((string)$block_line, ENT_QUOTES, 'UTF-8')?> / <?php echo htmlspecialchars((string)$review_line, ENT_QUOTES, 'UTF-8')?></b>。分数为两阶段最高风险参考值，各阶段结果见详情；AI 评级并非校准概率。</p>
+<?php }elseif($is_self){?>
+  <p class="greenlog-line"><?php echo $is_ai ? 'AI 风险评级（并非校准概率）' : '图片阈值'?>：评分 <b><?php echo htmlspecialchars((string)$block_line, ENT_QUOTES, 'UTF-8')?></b> 以上直接拦截，<b><?php echo htmlspecialchars((string)$review_line, ENT_QUOTES, 'UTF-8')?></b> 以上转人工。改阈值在<a href="./set.php?mod=green">内容检测设置</a>。</p>
 <?php }
 if($video_on){?>
   <p class="greenlog-line">视频：抽帧打分，<b><?php echo htmlspecialchars($v_block, ENT_QUOTES, 'UTF-8')?></b> 以上的帧算命中，够 <b><?php echo $v_hit?></b> 帧才封禁，只命中 1 帧转人工。
-  当前 <b<?php echo $queued > 0 ? ' class="text-warning"' : ''?>><?php echo $queued?></b> 个任务在等结果<?php if($queued > 0){?>（超过 <?php echo $v_timeout?> 分钟没结果的会自动放行）<?php }?>。
+  当前 <b<?php echo $queued > 0 ? ' class="text-warning"' : ''?>><?php echo $queued?></b> 个任务在等结果<?php if($queued > 0){?>（超过 <?php echo $v_timeout?> 分钟没结果的<?php echo $is_hybrid || ($is_ai && empty($conf['green_ai_failopen'])) ? '会转人工' : '会自动放行'?>）<?php }?>。
+  <?php if($is_hybrid){?>本机和 AI 分别统计命中帧数，不合并凑数；此处证据与帧数来自决定最终判定的阶段，两阶段明细见详情。<?php }?>
   <?php if($queued > 5){?><span class="text-danger">积压这么多通常是回调没通或者检测服务挂了，去设置页看看「检测服务状态」那行。</span><?php }?></p>
 <?php }?>
   <p class="greenlog-line">命中通知：<?php if(!$notify_on){?><b>未开启</b>——拦截和待人工只在这一页显示，不会主动告诉你，去<a href="./set.php?mod=green">内容检测设置</a>可以打开。<?php }else{?><b class="text-success">已开启</b>，<b>已拦截</b>和<b>待人工</b>会发邮件到 <b><?php echo htmlspecialchars($notify_to !== '' ? $notify_to : '（没填收件人，发件邮箱也是空的）', ENT_QUOTES, 'UTF-8')?></b><?php if($notify_gap > 0){?>，同一 <?php echo $notify_gap?> 分钟内只发一封、期间的条数并进下一封<?php }else{?>，每命中一条发一封<?php }?>。<?php if(!$notify_ready){?><span class="text-danger">但发信通道还没配好，信发不出去（只写日志，不影响上传）。</span><?php }?><?php }?></p>
@@ -155,7 +167,7 @@ function render_greenlog_rows($rows){
 		//分数越高条越红，扫一眼就知道这批文件整体什么水平
 		$bar = min(100, max(0, $score * 100));
 		$scored = in_array($r['engine'], $scored_engines, true);
-		$is_video = ($r['engine'] === 'self-video');
+		$is_video = in_array($r['engine'], ['self-video', 'ai-video', 'hybrid-video'], true);
 		//视频多一行「命中几帧 @几分几秒」，这是判断误判的关键信息：
 		//只命中 1 帧的多半是转场或泳装剧照，连着命中好几帧才是真有问题
 		$frames = isset($r['frames']) ? (string)$r['frames'] : '';
@@ -262,11 +274,11 @@ if($kw !== ''){
 	$where .= ' AND (g.name LIKE :kw OR g.ip LIKE :kw OR g.hash LIKE :kw)';
 	$params[':kw'] = '%'.$kw.'%';
 }
-//视频记录就是 engine='self-video' 这一种，其余都算图片
+// 两种视频引擎共享证据帧与播放入口，其余记录算图片。
 if($etype === 'video'){
-	$where .= " AND g.engine='self-video'";
+	$where .= " AND g.engine IN ('self-video','ai-video','hybrid-video')";
 }elseif($etype === 'image'){
-	$where .= " AND g.engine<>'self-video'";
+	$where .= " AND g.engine NOT IN ('self-video','ai-video','hybrid-video')";
 }
 
 /*
